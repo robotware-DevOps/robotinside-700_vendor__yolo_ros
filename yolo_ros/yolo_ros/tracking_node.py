@@ -23,10 +23,7 @@ from rclpy.lifecycle import LifecycleNode
 from rclpy.lifecycle import TransitionCallbackReturn
 from rclpy.lifecycle import LifecycleState
 
-import cv2
 import numpy as np
-import message_filters
-from cv_bridge import CvBridge
 
 from ultralytics.engine.results import Boxes
 from ultralytics.trackers.basetrack import BaseTrack
@@ -34,7 +31,6 @@ from ultralytics.trackers import BOTSORT, BYTETracker
 from ultralytics.utils import IterableSimpleNamespace, YAML
 from ultralytics.utils.checks import check_requirements, check_yaml
 
-from sensor_msgs.msg import Image
 from yolo_msgs.msg import Detection
 from yolo_msgs.msg import DetectionArray
 
@@ -58,8 +54,10 @@ class TrackingNode(LifecycleNode):
         # Params
         self.declare_parameter("tracker", "bytetrack.yaml")
         self.declare_parameter("image_reliability", QoSReliabilityPolicy.BEST_EFFORT)
-
-        self.cv_bridge = CvBridge()
+        # Boxes(orig_shape) 자리를 채우는 값. ultralytics 는 xywh(비정규화)만 읽으므로
+        # 추적 결과에 영향이 없다 — 이미지 구독을 없앤 뒤 남은 형식상의 인자다.
+        self.declare_parameter("image_height", 720)
+        self.declare_parameter("image_width", 1280)
 
     def on_configure(self, state: LifecycleState) -> TransitionCallbackReturn:
         """
@@ -76,6 +74,10 @@ class TrackingNode(LifecycleNode):
 
         self.image_reliability = (
             self.get_parameter("image_reliability").get_parameter_value().integer_value
+        )
+        self._orig_shape = (
+            self.get_parameter("image_height").get_parameter_value().integer_value,
+            self.get_parameter("image_width").get_parameter_value().integer_value,
         )
 
         self.tracker = self.create_tracker(tracker_name)
@@ -97,25 +99,28 @@ class TrackingNode(LifecycleNode):
         """
         self.get_logger().info(f"[{self.get_name()}] Activating...")
 
-        image_qos_profile = QoSProfile(
-            reliability=self.image_reliability,
-            history=QoSHistoryPolicy.KEEP_LAST,
-            durability=QoSDurabilityPolicy.VOLATILE,
-            depth=1,
+        # ⛔ 2026-11-02 (RW-150i): image_raw 구독 + ApproximateTimeSynchronizer 제거.
+        #
+        # 1) 픽셀이 쓰이지 않는다. ByteTrack 의 init_track() 은 results 의
+        #    xywh/conf/cls 만 보고 img 를 한 번도 참조하지 않는다. GMC 분기는
+        #    BOTSORT 전용(bytetrack 에는 self.gmc 가 없다)이라 진입조차 안 한다.
+        #    즉 1280x720 을 디코딩하고 rgb8→bgr8→rgb8 왕복(프레임당 5.5 MB)까지 해서
+        #    쓰지 않는 인자로 넘기고 버렸다.
+        #
+        # 2) **동기화가 검출을 버린다.** /detections 의 header.stamp 는 원본 컬러
+        #    프레임 시각인데(npu_bridge 가 color.header 를 그대로 복사), NPU 왕복이
+        #    0.6~1.0 s 걸린다. 이미지 큐는 queue_size=10 @15fps = **0.67 s** 분량뿐이라
+        #    검출이 도착할 땐 짝이 될 이미지가 이미 밀려나 있다.
+        #    2026-10-28 농장 bag 16개 실측: 객체 검출 7697건 중 **807건(10%)** 소실,
+        #    과부하 run 은 **30%** 까지. 유실분은 전부 같은 stamp 의 컬러 프레임이
+        #    실제로 존재했다 — "이미지가 없어서"가 아니라 큐 경계 문제다.
+        #
+        # 동기화를 없애면 /detections 1건 = /tracking 1건이라 손실이 구조적으로 0.
+        # 출력 header 는 검출 메시지 것을 쓴다 — npu_bridge 가 컬러 header 를 그대로
+        # 복사하므로 stamp·frame_id 가 기존과 비트 단위로 동일하다.
+        self.detections_sub = self.create_subscription(
+            DetectionArray, "detections", self.detections_cb, 10
         )
-
-        # Subs
-        self.image_sub = message_filters.Subscriber(
-            self, Image, "image_raw", qos_profile=image_qos_profile
-        )
-        self.detections_sub = message_filters.Subscriber(
-            self, DetectionArray, "detections", qos_profile=10
-        )
-
-        self._synchronizer = message_filters.ApproximateTimeSynchronizer(
-            (self.image_sub, self.detections_sub), 10, 0.5
-        )
-        self._synchronizer.registerCallback(self.detections_cb)
 
         super().on_activate(state)
         self.get_logger().info(f"[{self.get_name()}] Activated")
@@ -199,22 +204,19 @@ class TrackingNode(LifecycleNode):
         tracker = TRACKER_MAP[cfg.tracker_type](args=cfg, frame_rate=1)
         return tracker
 
-    def detections_cb(self, img_msg: Image, detections_msg: DetectionArray) -> None:
+    def detections_cb(self, detections_msg: DetectionArray) -> None:
         """
-        Synchronized callback for image and detections.
+        Detections callback. Performs tracking and republishes with track IDs.
 
-        Performs tracking on detections and publishes tracked results with IDs.
+        2026-11-02: 이미지 인자를 없앴다 (위 on_activate 주석 참조).
+        Boxes 의 orig_shape 는 비정규화 접근(xywh)만 쓰므로 값이 읽히지 않는다 —
+        그래도 명시적으로 파라미터화해 의미를 남긴다.
 
-        @param img_msg Image message
         @param detections_msg Detections message
         """
 
         tracked_detections_msg = DetectionArray()
-        tracked_detections_msg.header = img_msg.header
-
-        # Convert image
-        cv_image = self.cv_bridge.imgmsg_to_cv2(img_msg, desired_encoding="bgr8")
-        cv_image = cv2.cvtColor(cv_image, cv2.COLOR_BGR2RGB)
+        tracked_detections_msg.header = detections_msg.header
 
         # Parse detections
         detection_list = []
@@ -235,14 +237,14 @@ class TrackingNode(LifecycleNode):
         # Tracking
         if len(detection_list) > 0:
 
-            det = Boxes(np.array(detection_list), (img_msg.height, img_msg.width))
-            tracks = self.tracker.update(det, cv_image)
+            det = Boxes(np.array(detection_list), self._orig_shape)
+            tracks = self.tracker.update(det)
 
             if len(tracks) > 0:
 
                 for t in tracks:
 
-                    tracked_box = Boxes(t[:-1], (img_msg.height, img_msg.width))
+                    tracked_box = Boxes(t[:-1], self._orig_shape)
                     tracked_detection: Detection = detections_msg.detections[int(t[-1])]
 
                     # Get boxes values
