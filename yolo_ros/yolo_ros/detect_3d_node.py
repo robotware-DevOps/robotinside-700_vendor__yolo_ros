@@ -35,6 +35,7 @@ from tf2_ros.transform_listener import TransformListener
 
 from sensor_msgs.msg import CameraInfo, Image
 from geometry_msgs.msg import TransformStamped
+from tf2_msgs.msg import TFMessage
 from yolo_msgs.msg import Detection
 from yolo_msgs.msg import DetectionArray
 from yolo_msgs.msg import KeyPoint3D
@@ -84,6 +85,12 @@ class Detect3DNode(LifecycleNode):
         # ⚠️ CPU 를 줄이는 변경이 아니다 — 버려지던 검출을 되살리는 변경이다.
         self.declare_parameter("sync_queue_size", 30)
         self.declare_parameter("sync_slop_sec", 0.5)
+        # 2026-11-03: 카메라 ← target_frame(base_link) 는 URDF 고정 관절이라 /tf_static 에 있다.
+        #   TransformListener 는 /tf(91 msg/s, 팔·바퀴 관절 포함)까지 전부 받아 정차 중에도
+        #   코어 14% 를 쓴다 (젯슨 실측). true 면 /tf_static 만 받아 같은 Buffer 에 넣는다 —
+        #   lookup_transform 코드는 그대로. target_frame 을 odom·map 같은 움직이는 프레임으로
+        #   바꿀 거면 false (기존 TransformListener).
+        self.declare_parameter("tf_static_only", True)
 
         # Auxiliary variables
         self.tf_buffer = Buffer()
@@ -133,7 +140,19 @@ class Detect3DNode(LifecycleNode):
             durability=QoSDurabilityPolicy.VOLATILE,
             depth=1,
         )
-        self.tf_listener = TransformListener(self.tf_buffer, self)
+        if self.get_parameter("tf_static_only").get_parameter_value().bool_value:
+            self.tf_listener = None
+            self._tf_static_sub = self.create_subscription(
+                TFMessage, "/tf_static", self._on_tf_static,
+                QoSProfile(depth=100, reliability=QoSReliabilityPolicy.RELIABLE,
+                           durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
+                           history=QoSHistoryPolicy.KEEP_LAST))
+            self.get_logger().info(
+                f"[{self.get_name()}] TF = /tf_static 만 ({self.target_frame} ← 카메라 고정). "
+                "롤백: tf_static_only:=false")
+        else:
+            self._tf_static_sub = None
+            self.tf_listener = TransformListener(self.tf_buffer, self)
 
         # Pubs
         self._pub = self.create_publisher(DetectionArray, "detections_3d", 10)
@@ -215,6 +234,9 @@ class Detect3DNode(LifecycleNode):
         self.get_logger().info(f"[{self.get_name()}] Cleaning up...")
 
         del self.tf_listener
+        if self._tf_static_sub is not None:
+            self.destroy_subscription(self._tf_static_sub)
+            self._tf_static_sub = None
         self.destroy_publisher(self._pub)
 
         super().on_cleanup(state)
@@ -1212,6 +1234,10 @@ class Detect3DNode(LifecycleNode):
                 msg_array.data.append(msg)
 
         return msg_array
+
+    def _on_tf_static(self, msg: TFMessage) -> None:
+        for tf in msg.transforms:
+            self.tf_buffer.set_transform_static(tf, "tf_static_only")
 
     def get_transform(self, frame_id: str) -> Tuple[np.ndarray]:
         """
