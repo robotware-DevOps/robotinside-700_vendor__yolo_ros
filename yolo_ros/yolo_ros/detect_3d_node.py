@@ -35,6 +35,7 @@ from tf2_ros.transform_listener import TransformListener
 
 from sensor_msgs.msg import CameraInfo, Image
 from geometry_msgs.msg import TransformStamped
+from tf2_msgs.msg import TFMessage
 from yolo_msgs.msg import Detection
 from yolo_msgs.msg import DetectionArray
 from yolo_msgs.msg import KeyPoint3D
@@ -66,6 +67,30 @@ class Detect3DNode(LifecycleNode):
             "depth_image_reliability", QoSReliabilityPolicy.BEST_EFFORT
         )
         self.declare_parameter("depth_info_reliability", QoSReliabilityPolicy.BEST_EFFORT)
+
+        # ⛔ 2026-11-02 (RW-150i): 동기화 큐가 작아 검출을 버리고 있었다.
+        #
+        # /detections 의 header.stamp 는 원본 컬러 프레임 시각인데 NPU 왕복이
+        # 0.6~1.0 s 걸린다. 반면 depth 큐는 queue_size=10 @15fps = **0.67 s** 분량
+        # 뿐이라, 검출이 도착할 땐 짝이 될 depth 가 이미 밀려나 있다.
+        #
+        # 2026-10-28 농장 bag 실측 (/tracking → /detections_3d):
+        #   도달 건 지연 p50 0.66~0.71 s / 유실 건 p50 0.71~0.90 s
+        #   유실 건의 57~74% 가 0.67 s 초과 — 큐 경계가 그대로 보인다.
+        #   같은 stamp 의 depth camera_info 부재는 유실 463건 중 **0건**이었다.
+        #   즉 "데이터가 없어서"가 아니라 "큐에서 밀려나서"다.
+        #
+        # 30 = 15 fps 기준 2.0 s 분량으로 지연 p99(1.2~1.5 s)를 덮는다.
+        # 대가는 메모리: depth 1.84 MB × 30 ≈ 55 MB 상주 (젯슨 7.3 GB 에서 수용 가능).
+        # ⚠️ CPU 를 줄이는 변경이 아니다 — 버려지던 검출을 되살리는 변경이다.
+        self.declare_parameter("sync_queue_size", 30)
+        self.declare_parameter("sync_slop_sec", 0.5)
+        # 2026-11-03: 카메라 ← target_frame(base_link) 는 URDF 고정 관절이라 /tf_static 에 있다.
+        #   TransformListener 는 /tf(91 msg/s, 팔·바퀴 관절 포함)까지 전부 받아 정차 중에도
+        #   코어 14% 를 쓴다 (젯슨 실측). true 면 /tf_static 만 받아 같은 Buffer 에 넣는다 —
+        #   lookup_transform 코드는 그대로. target_frame 을 odom·map 같은 움직이는 프레임으로
+        #   바꿀 거면 false (기존 TransformListener).
+        self.declare_parameter("tf_static_only", True)
 
         # Auxiliary variables
         self.tf_buffer = Buffer()
@@ -115,7 +140,19 @@ class Detect3DNode(LifecycleNode):
             durability=QoSDurabilityPolicy.VOLATILE,
             depth=1,
         )
-        self.tf_listener = TransformListener(self.tf_buffer, self)
+        if self.get_parameter("tf_static_only").get_parameter_value().bool_value:
+            self.tf_listener = None
+            self._tf_static_sub = self.create_subscription(
+                TFMessage, "/tf_static", self._on_tf_static,
+                QoSProfile(depth=100, reliability=QoSReliabilityPolicy.RELIABLE,
+                           durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
+                           history=QoSHistoryPolicy.KEEP_LAST))
+            self.get_logger().info(
+                f"[{self.get_name()}] TF = /tf_static 만 ({self.target_frame} ← 카메라 고정). "
+                "롤백: tf_static_only:=false")
+        else:
+            self._tf_static_sub = None
+            self.tf_listener = TransformListener(self.tf_buffer, self)
 
         # Pubs
         self._pub = self.create_publisher(DetectionArray, "detections_3d", 10)
@@ -147,8 +184,14 @@ class Detect3DNode(LifecycleNode):
             self, DetectionArray, "detections"
         )
 
+        qsize = self.get_parameter("sync_queue_size").get_parameter_value().integer_value
+        slop = self.get_parameter("sync_slop_sec").get_parameter_value().double_value
+        self.get_logger().info(
+            f"[{self.get_name()}] sync queue={qsize} slop={slop}s "
+            f"(≈{qsize / 15.0:.1f}s @15fps — NPU 지연보다 커야 검출을 안 버린다)"
+        )
         self._synchronizer = message_filters.ApproximateTimeSynchronizer(
-            (self.depth_sub, self.depth_info_sub, self.detections_sub), 10, 0.5
+            (self.depth_sub, self.depth_info_sub, self.detections_sub), qsize, slop
         )
         self._synchronizer.registerCallback(self.on_detections)
 
@@ -191,6 +234,9 @@ class Detect3DNode(LifecycleNode):
         self.get_logger().info(f"[{self.get_name()}] Cleaning up...")
 
         del self.tf_listener
+        if self._tf_static_sub is not None:
+            self.destroy_subscription(self._tf_static_sub)
+            self._tf_static_sub = None
         self.destroy_publisher(self._pub)
 
         super().on_cleanup(state)
@@ -1188,6 +1234,10 @@ class Detect3DNode(LifecycleNode):
                 msg_array.data.append(msg)
 
         return msg_array
+
+    def _on_tf_static(self, msg: TFMessage) -> None:
+        for tf in msg.transforms:
+            self.tf_buffer.set_transform_static(tf, "tf_static_only")
 
     def get_transform(self, frame_id: str) -> Tuple[np.ndarray]:
         """
